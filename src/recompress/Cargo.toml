@@ -1,0 +1,13 @@
+[package]
+name = "recompress"
+version = "0.1.0"
+edition = "2021"
+description = "C interface to preflate-rs for dva: deflate stream <-> plain text + corrections"
+[lib]
+crate-type = ["staticlib", "cdylib"]
+[dependencies]
+preflate-rs = "=0.7.6"
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
