@@ -1,0 +1,5 @@
+/bin/
+/zstd-1.5.7/
+/zstd-1.5.7.tar.gz
+/src/recompress/target/
+__pycache__/
