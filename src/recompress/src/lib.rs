@@ -43,6 +43,91 @@ fn join(pieces: &[(&[u8], &[u8])]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+type Pieces = Vec<std::sync::Arc<(Vec<u8>, Vec<u8>)>>;
+/// what comes later: does the library give the same stream back?
+pub struct Verdict(std::sync::mpsc::Receiver<bool>);
+
+/// The stream in several pieces. Every one goes to another thread, which puts it together again and compares while the next one is taken apart
+fn split_pieces(data: &std::sync::Arc<Vec<u8>>) -> Option<(Pieces, usize, Verdict)> {
+    let first = 262144;
+    let (to, from) = std::sync::mpsc::channel::<(std::sync::Arc<(Vec<u8>, Vec<u8>)>, usize, usize)>();
+    let (say, verdict) = std::sync::mpsc::channel();
+    let d = data.clone();
+    std::thread::spawn(move || {
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let mut p = RecreateStreamProcessor::new();
+            from.into_iter().all(|(x, at, end)| p.recompress(&mut Cursor::new(&x.0), &x.1).is_ok_and(|r| r.0[..] == d[at..end]))
+        }));
+        let _ = say.send(r.unwrap_or(false));
+    });
+    let mut p = PreflateStreamProcessor::new(&PreflateConfig { max_chain_length: 4096, plain_text_limit: LIMIT, verify_compression: false });
+    let (mut at, mut step, mut total, mut out) = (0, first, 0usize, Vec::new());
+    while !p.is_done() {
+        let end = data.len().min(at + step);
+        match p.decompress(&data[at..end]) {
+            Ok(r) if r.compressed_size > 0 || p.is_done() => {
+                total += p.plain_text().len();
+                if total > LIMIT {
+                    return None;
+                }
+                let x = std::sync::Arc::new((p.plain_text().text().to_vec(), r.corrections));
+                out.push(x.clone());
+                let _ = to.send((x, at, at + r.compressed_size));
+                at += r.compressed_size;
+                p.shrink_to_dictionary();
+                step = ((data.len() - at) / 5 * 2).max(120_000); // smaller and smaller, so that little is left to compare when the last one is apart
+            }
+            Err(e) if end < data.len() && e.exit_code() == ExitCode::ShortRead => step *= 2,
+            _ => return None,
+        }
+    }
+    Some((out, at, Verdict(verdict)))
+}
+
+/// Like rc_split, for those who are in a hurry. A large stream is tried in pieces and as a whole at the same time; the pieces are taken if the library manages them, whoever is first, so the answer is always the same.
+/// It comes before anybody has compared: verdict is where to ask for that later (rc_verdict), null: compared already
+/// # Safety
+/// as rc_split; verdict must be writable
+#[no_mangle]
+pub unsafe extern "C" fn rc_split_soon(data: *const u8, len: usize, sink: Sink, ctx: *mut core::ffi::c_void, verdict: *mut *mut Verdict) -> usize {
+    *verdict = std::ptr::null_mut();
+    if len < 400_000 {
+        return rc_split(data, len, sink, ctx);
+    }
+    let own = std::sync::Arc::new(std::slice::from_raw_parts(data, len).to_vec());
+    let (d, (to, from), (say, later)) = (own.clone(), std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    std::thread::spawn(move || {
+        let r = catch_unwind(AssertUnwindSafe(|| split(&d, d.len()))).ok().flatten().map(|(v, used)| (v.into_iter().map(std::sync::Arc::new).collect::<Pieces>(), used));
+        if to.send(r.clone()).is_err() {
+            return; // nobody waits: the pieces were taken
+        }
+        if let Some((v, used)) = r {
+            let l: Vec<(&[u8], &[u8])> = v.iter().map(|x| (&x.0[..], &x.1[..])).collect();
+            let same = catch_unwind(AssertUnwindSafe(|| join(&l).is_some_and(|x| x[..] == d[..used]))).unwrap_or(false);
+            let _ = say.send(same);
+        }
+    });
+    let r = catch_unwind(AssertUnwindSafe(|| split_pieces(&own))).ok().flatten().or_else(|| from.recv().ok().flatten().map(|(v, used)| (v, used, Verdict(later))));
+    match r {
+        Some((v, used, w)) => {
+            for x in &v {
+                sink(ctx, 0, x.0.as_ptr(), x.0.len());
+                sink(ctx, 1, x.1.as_ptr(), x.1.len());
+            }
+            *verdict = Box::into_raw(Box::new(w));
+            used
+        }
+        None => rc_split(data, len, sink, ctx),
+    }
+}
+/// 1: the library gives back the same stream. Waits until that is known
+/// # Safety
+/// v comes from rc_split_soon and is used once
+#[no_mangle]
+pub unsafe extern "C" fn rc_verdict(v: *mut Verdict) -> i32 {
+    Box::from_raw(v).0.recv().unwrap_or(false) as i32
+}
+
 /// Deflate stream at the start of data[..len] -> pieces, given to sink one after another (0, 1, 0, 1, ...). Returns the length of the stream, 0 if it cannot be taken apart.
 /// Every answer has been put together again and compared.
 /// # Safety
