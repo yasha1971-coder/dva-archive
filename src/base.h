@@ -307,6 +307,7 @@ struct Io {
   }
   virtual void flush(int fd) { need(!fdatasync(fd), "flush failed"); }
   virtual void cut(int fd, u64 size) { need(!ftruncate(fd, size), "truncate failed"); }
+  virtual void name(const string &from, const string &to) { need(!::rename(from.c_str(), to.c_str()), "cannot give the file its name"); }  // takes the place of the file that has it, in one step
 };
 struct Fd {
   int fd = -1;

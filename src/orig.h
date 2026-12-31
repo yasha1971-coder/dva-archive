@@ -9,6 +9,7 @@ struct Originals {
   struct One {
     string_view name;
     i64 commit;  // number of its release, -1: none
+    bool inside;  // not a file of the folder, but a packed file found in one of them
   };
   struct Fr {
     u64 off;
@@ -29,32 +30,44 @@ struct Originals {
     if (z.empty()) return;
     In in(unzip(z, mem));
     u32 n = in.v32(), nf = in.v32(), nb = in.v32();
-    u64 at = in.v();
+    u64 at = a.six ? in.v() : 0;
+    i64 next = 0;
     need(n <= u64(in.e - in.p) && nf <= n && nb <= u64(in.e - in.p), "bad list of originals");
     one.reserve(n);
     for (u32 i = 0; i < n; i++) {
       One o;
       o.name = in.until(0);
-      o.commit = i64(in.v()) - 1;
-      need(o.commit < i64(a.count[COMMIT]), "bad list of originals");
+      u64 c = in.v();
+      o.commit = a.six ? i64(c) - 1 : c ? next + unzz((c - 1) >> 1) : -1;
+      o.inside = !a.six && c && !(c & 1);
+      need(o.commit >= -1 && o.commit < i64(a.count[COMMIT]), "bad list of originals");
+      if (o.commit >= 0) next = o.commit + 1;
       one.push_back(o);
     }
+    auto place = [&](u64 len) {  // the old version has them one behind another
+      need(at < 1ull << 62 && len <= a.size && at <= a.size - len, "bad list of originals");
+    };
     for (u32 i = 0, k = 0; i < nf; i++) {
       Fr f{at, 0, k};
       u32 c = in.v32();
       need(c && c <= n - k, "bad list of originals");
       k += c;
-      at += f.len = in.v32();
+      if (!a.six) f.off = at += unzz(in.v());
+      f.len = in.v32();
+      place(f.len);
+      at += f.len;
       fr.push_back(f);
       need(i + 1 < nf || k == n, "bad list of originals");
     }
     for (u32 i = 0; i < nb; i++) {
       Big b;
+      if (!a.six) at += unzz(in.v());
       b.off = at;
       b.len = in.v();
       b.size = in.v();
       b.crc = get_le(in.take(4).data(), 4);
-      need(b.len <= b.size && b.len <= a.size - std::min(a.size, at), "bad list of originals");
+      need(b.len <= b.size, "bad list of originals");
+      place(b.len);
       at += b.len;
       big.push_back(b);
     }
@@ -63,6 +76,7 @@ struct Originals {
   u32 find(const string &name) const {
     i64 r = -1;
     for (u32 i = 0; i < one.size(); i++) {
+      if (one[i].inside) continue;
       if (one[i].name == name) return i;
       size_t q = one[i].name.rfind('/');  // without its directories, if that says enough
       if (q != string_view::npos && one[i].name.substr(q + 1) == name) r = r == -1 ? i64(i) : -2;
@@ -118,6 +132,7 @@ struct Originals {
       vector<u32> l;
       for (auto &y : f) l.push_back(y.ref);
       a->prepare(BLOB, l);
+      a->look_up(l);
       v.reserve(16384);
       for (auto &y : f) {
         y.from = v.size();
@@ -137,11 +152,13 @@ struct Originals {
     string_view num, head, text, bin;
   };
   u32 now = ~0u;
+  bool busy = false;  // a recipe is being followed: its frame must stay
   Mem fmem;
   vector<Note> notes;
   const Note &note(u32 i) {
     u32 k = std::upper_bound(fr.begin(), fr.end(), i, [](u32 x, const Fr &f) { return x < f.first; }) - fr.begin() - 1;
     if (k != now) {
+      need(!busy, "internal error: another frame of recipes while one is in use");
       now = ~0u;
       notes.clear();
       fmem = Mem();
@@ -166,11 +183,16 @@ struct Originals {
     }
     return notes[i - fr[k].first];
   }
-  void build(u32 i, string &out) {  // the original, byte by byte; its SHA-256 is compared
+  void build(u32 i, string &out, const Known *known = nullptr) {  // the original, byte by byte; its SHA-256 is compared
     const Note &t = note(i);
     Files f;
+    struct Hold {
+      bool &b;
+      Hold(bool &x) : b(x) { b = true; }
+      ~Hold() { b = false; }
+    } hold(busy);
     if (one[i].commit >= 0 && t.num.size() && t.num[0] != N_BIG) f.open(a, one[i].commit);
-    Cook<Files> c{f, t.num, t.head, t.text, t.bin, [&](u32 k, string &o) { append(t.big + k, o); }};
+    Cook<Files> c{f, t.num, t.head, t.text, t.bin, [&](u32 k, string &o) { append(t.big + k, o); }, known};
     out.clear();
     need(t.size < 1ull << 32, "bad recipe");
     out.reserve(t.size + 64);
@@ -179,22 +201,21 @@ struct Originals {
   }
 };
 
+inline const bool can_unbox = [] {
+  original_inside = [](Archive &a, u32 k) {
+    Archive b;
+    Borrow l(b, a.f.fd, a.size, a.slot);
+    b.depth = a.depth + 1;
+    Originals o(b);
+    need(k < o.one.size(), "bad reference");
+    string s;
+    o.build(k, s);
+    return s;
+  };
+  return true;
+}();
+
 // ---- writing
-struct Pool {  // contents without repetition; they stay in memory until the archive is written
-  std::mutex mu;
-  std::unordered_set<Sha, ShaHash> have;
-  std::deque<string> keep;
-  vector<Input> in;
-  Sha put(int kind, string_view d) {
-    Sha h = Archive::git_sha(kind, d);
-    std::lock_guard<std::mutex> l(mu);
-    if (have.insert(h).second) {
-      keep.emplace_back(d);
-      in.push_back({h, kind, keep.back()});
-    }
-    return h;
-  }
-};
 struct Original {  // one file of the folder, ready for the archive
   string name, pkg, version;
   Recipe r;
@@ -204,10 +225,28 @@ struct Original {  // one file of the folder, ready for the archive
     Sha sha;
   };
   vector<F> files;
-  bool release = false;
+  bool release = false, inside = false;  // inside: a packed file found in a file of the folder
   i64 time = 0, commit = -1;
   int how = 0;  // 0: put together again, 1: as it is, 2: put together, a part inside as it is
   string why;
+};
+struct Pool {  // contents without repetition; they stay in memory until the archive is written
+  std::mutex mu;
+  std::unordered_set<Sha, ShaHash> have;
+  std::deque<string> keep;
+  vector<Input> in;
+  std::unordered_set<Sha, ShaHash> tried;                       // packed files inside others
+  std::deque<Original> inside;                                  // those that can be taken apart
+  std::unordered_map<Sha, Original *, ShaHash> box;  // by the SHA-1 of the packed file
+  Sha put(int kind, string_view d) {
+    Sha h = Archive::git_sha(kind, d);
+    std::lock_guard<std::mutex> l(mu);
+    if (have.insert(h).second) {
+      keep.emplace_back(d);
+      in.push_back({h, kind, keep.back()});
+    }
+    return h;
+  }
 };
 struct FromMemory {
   const vector<Item> &v;
@@ -221,13 +260,7 @@ struct FromMemory {
   u64 size(size_t i) const { return v[i].data.size(); }
   void append(size_t i, string &out) const { out += v[i].data; }
 };
-inline void prepare_original(string_view s, Original &o, Pool &pool) {
-  Taken t;
-  take_apart(s, o.name, t);
-  o.pkg = t.pkg;
-  o.version = t.version;
-  o.release = t.release;
-  o.time = std::min<i64>(std::max<i64>(t.time, 0), 1ll << 33);
+inline void write_recipe(string_view s, Taken &t, Original &o, const Known *known = nullptr) {  // tried out before it is kept
   auto fresh = [&] {
     o.r = Recipe();
     o.r.size = s.size();
@@ -241,7 +274,7 @@ inline void prepare_original(string_view s, Original &o, Pool &pool) {
     FromMemory f{t.files};
     string back;
     try {
-      Cook<FromMemory> c{f, In(o.r.num), In(o.r.head), In(o.r.text), In(o.r.bin), [&](u32 k, string &to) { to += o.r.big.at(k); }};
+      Cook<FromMemory> c{f, In(o.r.num), In(o.r.head), In(o.r.text), In(o.r.bin), [&](u32 k, string &to) { to += o.r.big.at(k); }, known};
       c.run(back);
     } catch (std::exception &e) { back.clear(); }
     good = back == s;
@@ -266,7 +299,51 @@ inline void prepare_original(string_view s, Original &o, Pool &pool) {
     putv(o.r.num, 0);
     o.r.big.emplace_back(s);
   }
-  for (auto &f : t.files) o.files.push_back({f.path, f.mode, pool.put(BLOB, f.data)});
+}
+inline bool keep_inner = false;  // --keep-inner: packed files inside a release stay as they are
+// a packed file inside a release that is worth taking apart
+inline bool worth_opening(string_view path, string_view s) {
+  auto ends = [&](string_view e) { return path.size() > e.size() && path.substr(path.size() - e.size()) == e; };
+  return !keep_inner && s.size() >= 16384 && (ends(".tar.gz") || ends(".tgz")) && gz_head(s);
+}
+inline void name_inside(Original &o, const string &path) {
+  o.inside = true;
+  o.name = path;
+  name_parts(path, o.pkg, o.version);
+  o.pkg = "\x02" + path.substr(0, path.rfind('/') + 1) + o.pkg;
+}
+inline void open_inside(const string &path, string_view s, const Sha &h, Pool &pool);
+inline void list_files(const Taken &t, Original &o, Pool &pool, bool open = true) {  // what the archive has to know of the release
+  if (!o.inside) o.pkg = t.pkg, o.version = t.version;
+  o.release = t.release;
+  o.time = std::min<i64>(std::max<i64>(t.time, 0), 1ll << 33);
+  for (auto &f : t.files) {
+    o.files.push_back({f.path, f.mode, pool.put(BLOB, f.data)});
+    if (open && worth_opening(f.path, f.data)) open_inside(f.path, f.data, o.files.back().sha, pool);
+  }
+}
+inline void open_inside(const string &path, string_view s, const Sha &h, Pool &pool) {
+  {
+    std::lock_guard<std::mutex> l(pool.mu);
+    if (!pool.tried.insert(h).second) return;
+  }
+  Taken t;
+  Original o;
+  take_apart(s, path, t);
+  if (!t.release || t.files.empty()) return;
+  write_recipe(s, t, o);
+  if (o.how) return;
+  name_inside(o, path);
+  list_files(t, o, pool, false);
+  std::lock_guard<std::mutex> l(pool.mu);
+  pool.inside.push_back(std::move(o));
+  pool.box[h] = &pool.inside.back();
+}
+inline void prepare_original(string_view s, Original &o, Pool &pool) {
+  Taken t;
+  take_apart(s, o.name, t);
+  write_recipe(s, t, o);
+  list_files(t, o, pool);
 }
 
 // "1.10.0-beta.2" as numbers and words. A word stands before the end, the end before a number: 1.0.0-rc.1 < 1.0.0 < 1.0.0.1
@@ -292,19 +369,40 @@ inline bool older(const string &a, const string &b) {
   }
 }
 
+// a frame of recipes: the files a..e of o. first: number of the first separate content of every one of them
+inline string recipe_frame(const vector<const Recipe *> &r, const vector<u64> &first) {
+  string s;
+  for (size_t j = 0; j < r.size(); j++)
+    for (u64 q : {r[j]->size, first[j], u64(r[j]->num.size()), u64(r[j]->head.size()), u64(r[j]->text.size()), u64(r[j]->bin.size())}) putv(s, q);
+  for (auto x : r) s += x->num;
+  for (auto x : r) s += x->head;
+  for (auto x : r) s += x->text;
+  for (auto x : r) s.append((const char *)x->sum.data(), 32), s += x->bin;
+  return s;
+}
+struct Pressed {  // a content with a place of its own
+  string z;
+  u64 size;
+  u32 crc;
+  Pressed(string &b, int level) : size(b.size()), crc(crc32(b)) {
+    if (b.size() && b.size() < 1u << 31) {
+      z = zip(b, level);
+      if (z.size() + b.size() / 512 < b.size()) return;
+    }
+    z = b;
+  }
+};
+const size_t RECIPES = 1 << 20;  // bytes in a frame of recipes, before zstd
 struct Originals_writer {
   vector<Original> &o;  // in their order in the archive
-  size_t frame = 1 << 20;
+  size_t frame = RECIPES;
   int level = 19;
-  u64 recipes = 0, kept = 0, list = 0;  // bytes in the archive
-  struct B {
+  struct F {
+    u32 count;
     string z;
-    u64 size;
-    u32 crc;
   };
-  string body, fr;
-  vector<B> bigs;
-  u32 frames = 0;
+  vector<F> f;
+  vector<std::unique_ptr<Pressed>> big;
   // everything that does not depend on the place in the file
   void press() {
     vector<std::pair<u32, u32>> cut;
@@ -316,74 +414,30 @@ struct Originals_writer {
       cut.back().second = i + 1;
       z += k;
     }
-    vector<string *> big;
-    vector<u32> first;
+    vector<string *> all;
+    vector<u64> first;
     for (auto &x : o) {
-      first.push_back(big.size());
-      for (auto &b : x.r.big) big.push_back(&b);
+      first.push_back(all.size());
+      for (auto &b : x.r.big) all.push_back(&b);
     }
-    vector<string> f(cut.size());
-    bigs.resize(big.size());
-    parallel(cut.size() + big.size(), [&](size_t i) {
+    f.resize(cut.size());
+    big.resize(all.size());
+    parallel(cut.size() + all.size(), [&](size_t i) {
       if (i < cut.size()) {
-        string s;
-        auto each = [&](auto g) {
-          for (u32 j = cut[i].first; j < cut[i].second; j++) g(o[j].r, j);
-        };
-        each([&](Recipe &r, u32 j) {
-          for (u64 q : {r.size, u64(first[j]), u64(r.num.size()), u64(r.head.size()), u64(r.text.size()), u64(r.bin.size())}) putv(s, q);
-        });
-        each([&](Recipe &r, u32) { s += r.num; });
-        each([&](Recipe &r, u32) { s += r.head; });
-        each([&](Recipe &r, u32) { s += r.text; });
-        each([&](Recipe &r, u32) { s.append((const char *)r.sum.data(), 32), s += r.bin; });
-        f[i] = zip(s, level);
+        vector<const Recipe *> r;
+        for (u32 j = cut[i].first; j < cut[i].second; j++) r.push_back(&o[j].r);
+        f[i] = {cut[i].second - cut[i].first, zip(recipe_frame(r, vector<u64>(first.begin() + cut[i].first, first.begin() + cut[i].second)), level)};
         return;
       }
-      string &b = *big[i - cut.size()];
-      B &q = bigs[i - cut.size()];
-      q.size = b.size();
-      q.crc = crc32(b);
-      if (b.size() && b.size() < 1u << 31) {
-        q.z = zip(b, level);
-        if (q.z.size() + b.size() / 512 < b.size()) {
-          string().swap(b);
-          return;
-        }
-      }
-      q.z.swap(b);
+      string &b = *all[i - cut.size()];
+      big[i - cut.size()].reset(new Pressed(b, level));
+      string().swap(b);
     });
-    frames = cut.size();
-    for (u32 i = 0; i < cut.size(); i++) {
-      putv(fr, cut[i].second - cut[i].first);
-      putv(fr, f[i].size());
-      body += f[i];
-    }
-    recipes = body.size();
-    for (auto &b : bigs) kept += b.z.size();
   }
-  string place(u64 at, PageRef &index) {
-    string s = body, l;
-    putv(l, o.size());
-    putv(l, frames);
-    putv(l, bigs.size());
-    putv(l, at);
-    for (auto &x : o) {
-      l += x.name;
-      l += '\0';
-      putv(l, x.commit + 1);
-    }
-    l += fr;
-    for (auto &b : bigs) {
-      putv(l, b.z.size());
-      putv(l, b.size);
-      put_le(l, b.crc, 4);
-      s += b.z;
-    }
-    string z = zip(l, level);
-    index = {0, 0, at + s.size(), u32(z.size()), crc32(z)};
-    list = z.size();
-    return s + z;
+  void place(Store &s) {
+    for (auto &x : o) s.one.push_back({x.name, x.commit, x.inside});
+    for (auto &x : f) s.rec.push_back({x.count, u32(x.z.size()), 0, x.z, &x == &f.back()});
+    for (auto &b : big) s.big.push_back({0, b->z.size(), b->size, b->crc, b->z, true});
   }
 };
 
@@ -412,6 +466,11 @@ struct Commits {
     }
     return p.put(TREE, s);
   }
+  static string text(const Sha &tree, const Sha *parent, i64 time, size_t i) {
+    string t = " " + std::to_string(time) + " +0000\n", s = "tree " + hex(tree.data()) + "\n";
+    if (parent) s += "parent " + hex(parent->data()) + "\n";
+    return s + "author dva <dva>" + t + "committer dva <dva>" + t + "\n" + std::to_string(i) + "\n";
+  }
   void make(vector<Original> &o, Pool &p) {
     string last;
     Sha parent{};
@@ -421,10 +480,7 @@ struct Commits {
     for (u32 i = 0; i < o.size(); i++) {
       if (!o[i].release) continue;
       if (!have || o[i].pkg != last) have = false, last = o[i].pkg;
-      string t = " " + std::to_string(o[i].time) + " +0000\n", s = "tree " + hex(tree(p, o[i].files, 0, o[i].files.size(), 0).data()) + "\n";
-      if (have) s += "parent " + hex(parent.data()) + "\n";
-      s += "author dva <dva>" + t + "committer dva <dva>" + t + "\n" + std::to_string(i) + "\n";
-      parent = p.put(COMMIT, s);
+      parent = p.put(COMMIT, text(tree(p, o[i].files, 0, o[i].files.size(), 0), have ? &parent : nullptr, o[i].time, i));
       have = true;
       of.push_back(i);
       lead.push_back(groups > 1 ? last + "\x01" : "");

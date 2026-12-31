@@ -2,6 +2,7 @@
 // A release holds the files that were inside; the recipe holds the rest: tar headers, order, times, owners, gzip headers, and what the compressor did differently from the library.
 #pragma once
 #include "sha256.h"
+#include <future>
 
 extern "C" {
 typedef void (*rc_sink)(void *ctx, int what, const uint8_t *data, size_t len);
@@ -12,6 +13,8 @@ struct rc_piece {
   size_t corr_len;
 };
 size_t rc_split(const uint8_t *data, size_t len, rc_sink sink, void *ctx);
+size_t rc_split_soon(const uint8_t *data, size_t len, rc_sink sink, void *ctx, void **verdict);
+int rc_verdict(void *verdict);
 int rc_join(const rc_piece *p, size_t n, rc_sink sink, void *ctx);
 void rc_quiet();
 }
@@ -141,11 +144,29 @@ struct Heads {
   }
 };
 
+// A stream that the library has put together already in this process: when the same text and the same corrections come back, so does the stream. An addition need not do it twice
+struct Known {
+  struct S {
+    string_view plain, stream;
+    const vector<std::pair<size_t, string>> *pieces;
+  };
+  vector<S> l;
+  const S *find(const vector<rc_piece> &p, const string &plain) const {
+    for (auto &x : l) {
+      if (x.pieces->size() != p.size() || x.plain != plain) continue;
+      bool same = true;
+      for (size_t i = 0; i < p.size(); i++) same &= p[i].plain_len == (*x.pieces)[i].first && string_view((const char *)p[i].corr, p[i].corr_len) == (*x.pieces)[i].second;
+      if (same) return &x;
+    }
+    return nullptr;
+  }
+};
 // ---- putting together. Files: size_t count(); u64 total(); const string &path(i); u64 size(i); void append(i, string &out)
 template <class Files> struct Cook {
   Files &f;
   In num, head, text, bin;
   std::function<void(u32, string &)> big;  // appends content number k of this recipe
+  const Known *known = nullptr;
   static const u64 MOST = 1ull << 32;
   void node(string &out, int depth) {
     need(depth < 4, "bad recipe");
@@ -178,6 +199,10 @@ template <class Files> struct Cook {
       if (i + 1 == p.size()) p[i].plain_len = plain.size() - at;
       need(p[i].plain_len <= plain.size() - at, "bad recipe");
       at += p[i].plain_len;
+    }
+    if (auto k = known ? known->find(p, plain) : nullptr) {
+      out += k->stream;
+      return;
     }
     double t = now_ms();
     need(rc_join(p.data(), p.size(), [](void *o, int, const uint8_t *d, size_t z) { ((string *)o)->append((const char *)d, z); }, &out), "cannot compress again");
@@ -512,15 +537,48 @@ inline size_t gz_head(string_view s) {  // length of a gzip header, 0: this is n
   if (f & 2) p += 2;
   return p < s.size() ? p : 0;
 }
-inline size_t take_stream(string_view d, string &plain, Pieces &pieces) {  // length of the deflate stream at the start of d, 0: the library does not manage it
+inline size_t take_stream(string_view d, string &plain, Pieces &pieces, void **verdict = nullptr) {  // length of the deflate stream at the start of d, 0: the library does not manage it
   std::pair<string *, Pieces *> to{&plain, &pieces};
-  size_t n = rc_split((const u8 *)d.data(), d.size(), [](void *c, int what, const uint8_t *p, size_t n) {
+  auto sink = [](void *c, int what, const uint8_t *p, size_t n) {
     auto &t = *(std::pair<string *, Pieces *> *)c;
     if (what == 0) t.second->push_back({n, ""}), t.first->append((const char *)p, n);
     else t.second->back().second.assign((const char *)p, n);
-  }, &to);
+  };
+  size_t n = verdict ? rc_split_soon((const u8 *)d.data(), d.size(), sink, &to, verdict) : rc_split((const u8 *)d.data(), d.size(), sink, &to);
   if (!n) plain.clear(), pieces.clear();
   return n;
+}
+// An addition wants the files of a release at once, and the library is slow: streams are unpacked the plain way first, and what the library has to say about them is asked for later, side by side
+struct Later {
+  bool soon = true;  // take answers of the library before it is known that it gives the same stream back; right() tells that in the end
+  vector<std::function<void()>> jobs;
+  std::mutex mu;
+  vector<void *> verdicts;
+  static Later *&now() {
+    static thread_local Later *l = nullptr;
+    return l;
+  }
+  size_t ask(string_view d, string &plain, Pieces &pieces) {
+    void *v = nullptr;
+    size_t n = take_stream(d, plain, pieces, soon ? &v : nullptr);
+    std::lock_guard<std::mutex> l(mu);
+    if (v) verdicts.push_back(v);
+    return n;
+  }
+  bool right() {
+    bool r = true;
+    for (void *v : verdicts) r &= rc_verdict(v) == 1;
+    verdicts.clear();
+    return r;
+  }
+};
+inline bool plain_first(string_view d, string &plain, size_t &used) {
+  Inflate i;
+  i.s = d;
+  if (!i.run(1u << 30)) return false;
+  plain = std::move(i.out);
+  used = i.at;
+  return true;
 }
 inline bool open_zip(Layer &l) {  // members by their place in the file
   string_view s = l.all;
@@ -554,8 +612,12 @@ inline bool open_zip(Layer &l) {  // members by their place in the file
     m.lead = at;
     at = m.body + m.packed;
     string_view d = s.substr(m.body, m.packed);
-    if (!m.deflated) m.plain = string(d), m.whole = true;
-    else if (take_stream(d, m.plain, m.pieces) == d.size() && d.size()) m.whole = true;
+    bool wait = false;
+    if (size_t used = 0; !m.deflated) m.plain = string(d), m.whole = true;
+    else if (Later::now()) {
+      if (!plain_first(d, m.plain, used) || used != d.size()) return false;
+      wait = true;
+    } else if (take_stream(d, m.plain, m.pieces) == d.size() && d.size()) m.whole = true;
     else {
       m.plain.clear(), m.pieces.clear();
       Inflate i;
@@ -563,17 +625,47 @@ inline bool open_zip(Layer &l) {  // members by their place in the file
       if (!i.run(1u << 30) || i.at != d.size()) return false;
       m.plain = std::move(i.out);
     }
-    string want;
-    put_le(want, crc32(m.plain), 4), put_le(want, m.packed, 4), put_le(want, m.plain.size(), 4);
-    m.exact = m.whole && s.substr(m.head + 14, 12) == want && s.substr(m.central + 16, 12) == want;
+    Member *q = &m;
+    auto exact = [q, s] {
+      string want;
+      put_le(want, crc32(q->plain), 4), put_le(want, q->packed, 4), put_le(want, q->plain.size(), 4);
+      q->exact = q->whole && s.substr(q->head + 14, 12) == want && s.substr(q->central + 16, 12) == want;
+    };
+    if (wait) Later::now()->jobs.push_back([q, d, exact, w = Later::now()] {
+      string again;
+      q->whole = w->ask(d, again, q->pieces) == d.size() && again == q->plain;
+      if (!q->whole) q->pieces.clear();
+      exact();
+    });
+    else exact();
   }
-  l.zip = std::move(v);
+  l.zip = std::move(v);  // the members stay where they are in memory
   return true;
 }
 inline void open_gz(Layer &l) {
   l.hlen = gz_head(l.all);
   if (!l.hlen) return;
   string_view d = l.all.substr(l.hlen);
+  if (Later *w = Later::now()) {  // the library begins right now
+    struct Answer {
+      string plain;
+      Pieces pieces;
+      size_t used = 0;
+      std::future<void> done;
+    };
+    auto a = std::make_shared<Answer>();
+    a->done = std::async(std::launch::async, [w, d, p = a.get()] { p->used = w->ask(d, p->plain, p->pieces); });
+    if (plain_first(d, l.plain, l.used)) {
+      l.gz = true;
+      w->jobs.push_back([&l, a] {
+        a->done.get();
+        l.whole = a->used == l.used && a->plain == l.plain;
+        if (l.whole) l.pieces.swap(a->pieces);
+      });
+      return;
+    }
+    a->done.get();
+  }
   l.used = take_stream(d, l.plain, l.pieces);
   l.gz = l.whole = l.used > 0;
   if (l.gz) return;
@@ -642,6 +734,19 @@ inline void drop_below_files(std::map<string, size_t> &at) {  // a path cannot b
     if (bad) i = at.erase(i);
     else ++i;
   }
+}
+inline void name_parts(string_view name, string &pkg, string &version) {  // package and version from the name of the file: up to the last - with a digit behind it
+  string b(name.substr(name.rfind('/') + 1));
+  for (const char *x : {".tgz", ".gem", ".tar.gz", ".tar", ".whl", ".zip"})
+    if (b.size() > strlen(x) && !b.compare(b.size() - strlen(x), string::npos, x)) b.resize(b.size() - strlen(x));
+  size_t q = 0, i = 0;
+  while ((i = b.find('-', i)) != string::npos)
+    if (++i < b.size() && isdigit(u8(b[i]))) {
+      q = i;
+      break;
+    }
+  pkg = q ? b.substr(0, q - 1) : b;
+  version = q ? b.substr(q) : "";
 }
 inline void take_apart(string_view s, const string &name, Taken &t) {
   Layer &l = t.top;
@@ -732,19 +837,7 @@ inline void take_apart(string_view s, const string &name, Taken &t) {
       if (!gem && x.first == "package.json") t.pkg = json_value(data[x.second], "name"), t.version = json_value(data[x.second], "version");
     }
   }
-  if (t.pkg.empty() || t.version.empty()) {  // from the name of the file: up to the last - with a digit behind it
-    string b = name.substr(name.rfind('/') + 1);
-    for (const char *x : {".tgz", ".gem", ".tar.gz", ".tar", ".whl", ".zip"})
-      if (b.size() > strlen(x) && !b.compare(b.size() - strlen(x), string::npos, x)) b.resize(b.size() - strlen(x));
-    size_t q = 0, i = 0;
-    while ((i = b.find('-', i)) != string::npos)
-      if (++i < b.size() && isdigit(u8(b[i]))) {
-        q = i;
-        break;
-      }
-    t.pkg = q ? b.substr(0, q - 1) : b;
-    t.version = q ? b.substr(q) : "";
-  }
+  if (t.pkg.empty() || t.version.empty()) name_parts(name, t.pkg, t.version);
 }
 
 struct Writing {  // a recipe from what was taken apart

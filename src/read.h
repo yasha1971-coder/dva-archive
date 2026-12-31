@@ -3,7 +3,7 @@
 #include "weave.h"
 
 namespace dva {
-static const char MAGIC[8] = {'D', 'V', 'A', '6', '\r', '\n', 0x1a, '\n'};
+static const char MAGIC[8] = {'D', 'V', 'A', '7', '\r', '\n', 0x1a, '\n'};  // the program before wrote '6' (FORMAT.md, part 13)
 static const u32 SLOT = 32, DATA = 8 + 2 * SLOT;  // file: magic, two slots, data
 struct Slot {
   u64 gen = 0, off = 0;
@@ -39,35 +39,26 @@ struct PageRef {
   u64 off;
   u32 len, crc;
 };  // first number of the page, number after its last one
-struct Name {
-  string name;
-  int kind;
-  u32 number;
-  i64 commit;
-};  // commit: number of the commit this name leads to, -1 if none
-struct Run {
-  u32 n, id;
-};  // n lines of a frame: id, id + 1, ...
-static const u32 HOP = 16;
-inline u32 sum(const Run *r) {
-  u64 a[HOP], s = 0;
-  memcpy(a, r, sizeof a);
-  for (u32 i = 0; i < HOP; i++) s += a[i];
-  return u32(s);
-}                                               // lines in HOP runs (n is the low half, so carries do no harm)
-typedef std::pair<Frame *, vector<Run>> Lines;  // a text as runs of lines
+struct Archive;
+inline string (*original_inside)(Archive &, u32) = nullptr;  // orig.h: an original file that is a file of a release, too
 
 struct Archive {
   Fd f;
   u64 size = 0, reads = 0, bytes = 0;
   Slot slot;
   int which = 0;
-  u64 tail = DATA;
-  u32 packed = 0; /* two notes for the writer */
+  bool six = false;     // written by the program before
+  u64 tail = DATA;      // what lies before never changes, what comes after is written anew by every addition
+  u64 jump = 0;         // bytes between the tail as it was and the place where it is now: not 0 only while an addition is going on
+  bool small = false;   // how it was packed: an addition goes on the same way
+  bool keep = false;    // --keep-inner: this, too
+  u32 packed = 0;       // files below this number are woven
+  u32 trees0 = 0;       // trees below this number belong to the first packing
+  string mid;           // a note for the writer: state of SHA-256 over the part before the tail, up to its last whole 64 bytes
   vector<PageRef> pages[SPACES];
-  u32 count[KINDS] = {}; /* number after the last one */
-  PageRef names_at{}, origs_at{};
-  Mem name_mem;
+  u32 count[KINDS] = {};  // number after the last one
+  u64 text_end = 0;
+  PageRef origs_at{};
   std::unordered_map<u64, vector<FrameRef>> pc;
   std::unordered_map<u64, std::unique_ptr<Frame>> fc;
 
@@ -93,18 +84,33 @@ struct Archive {
     return {map + off, n};
   }
   void open(const string &path, bool write = false) {
-    f.fd = ::open(path.c_str(), (write ? O_RDWR : O_RDONLY) | O_CLOEXEC);
-    need(f.fd >= 0, "cannot open archive");
-    need(!flock(f.fd, write ? LOCK_EX : LOCK_SH), "cannot lock archive");
-    load();
+    for (;;) {
+      f.fd = ::open(path.c_str(), (write ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+      need(f.fd >= 0, "cannot open archive");
+      need(!flock(f.fd, write ? LOCK_EX : LOCK_SH), "cannot lock archive");
+      if (!write || is(path)) try {  // while this one waited, a repacked archive may have taken the place of the file: what is written to the old one would be lost
+          load();
+          return;
+        } catch (Error &) {
+          if (write || is(path)) throw;  // a reader that came just before the change: the old file does not count any more
+        }
+      if (map) munmap((void *)map, mapped), map = nullptr;
+      ::close(f.fd);
+      f.fd = -1;
+    }
+  }
+  bool is(const string &path) const {  // the open file still has this name
+    struct stat x, y;
+    need(!fstat(f.fd, &x), "stat");
+    return !stat(path.c_str(), &y) && x.st_ino == y.st_ino && x.st_dev == y.st_dev;
   }
   void load() {
     struct stat st;
     need(!fstat(f.fd, &st), "stat");
     size = st.st_size;
-    need(size >= DATA, "not a DVA6 archive");
+    need(size >= DATA, "not a dva archive");
     string_view h = read(0, DATA);
-    need(!memcmp(h.data(), MAGIC, 8), "not a DVA6 archive");
+    need(!memcmp(h.data(), MAGIC, 3) && !memcmp(h.data() + 4, MAGIC + 4, 4) && (h[3] == '6' || h[3] == '7'), "not a dva archive, or one of another version");
     Slot s[2];
     bool ok[2];
     for (int i = 0; i < 2; i++) ok[i] = Slot::get(&h[8 + i * SLOT], s[i]);
@@ -118,7 +124,19 @@ struct Archive {
     need(crc32(r) == slot.crc, "root damaged");
     In in(r);
     tail = in.v();
+    six = tail != 7;  // the root tells the version; an old one starts with a place in the file, which is never below 72
+    if (!six) {
+      tail = in.v();
+      jump = in.v();
+      u32 how = in.v32();
+      need(how < 4, "archive of a later version");
+      small = how & 1;
+      keep = how >> 1;
+    }
+    need(tail >= DATA && tail <= size, "bad root");
     packed = in.v32();
+    trees0 = ~0u;
+    if (!six) trees0 = in.v32(), mid = string(in.take(32));
     u64 at = 0;
     auto page = [&](PageRef &p) {
       p.off = at += unzz(in.v());
@@ -128,6 +146,7 @@ struct Archive {
     };
     for (int k = 0; k < SPACES; k++) {
       u32 c = in.v32();
+      need(!six || k != EDIT || !c, "this archive holds tags, dva never wrote such a one");
       u64 first = 0, most = k == TEXT ? 1ull << 60 : 1ull << 31;
       pages[k].clear();
       while (c--) {
@@ -140,11 +159,15 @@ struct Archive {
         pages[k].push_back(p);
       }
       if (k < KINDS) count[k] = first;
+      else if (k == EDIT) count[BLOB] = std::max<u64>(count[BLOB], first);
+      else text_end = first;
     }
-    page(names_at);
+    PageRef names{};
+    if (six) page(names), need(!names.len, "this archive holds names, dva never wrote such a one");
     page(origs_at);
     need(in.p == in.e, "bad root");
     need(packed <= count[BLOB], "bad root");
+    if (six) trees0 = count[TREE];
   }
   const vector<FrameRef> &page(int k, size_t i) {
     auto &keep = pc[u64(k) << 32 | i];
@@ -171,21 +194,31 @@ struct Archive {
     need(v.size() && v[0].first == p.first && first == p.end, "bad page");
     return keep = std::move(v);
   }
-  FrameRef where(int k, u64 x) {  // numbers may have gaps between frames
+  bool where(int k, u64 x, FrameRef &r) {  // numbers may have gaps between frames
     size_t i =
         std::upper_bound(pages[k].begin(), pages[k].end(), x, [](u64 a, const PageRef &p) { return a < p.first; }) - pages[k].begin();
-    need(i, "bad reference");
+    if (!i || x >= pages[k][i - 1].end) return false;
     auto &v = page(k, i - 1);
     size_t j = std::upper_bound(v.begin(), v.end(), x, [](u64 a, const FrameRef &r) { return a < r.first; }) - v.begin();
-    need(j && x - v[j - 1].first < v[j - 1].n, "bad reference");
-    return v[j - 1];
+    if (!j || x - v[j - 1].first >= v[j - 1].n) return false;
+    r = v[j - 1];
+    return true;
+  }
+  FrameRef where(int k, u64 x) {
+    FrameRef r;
+    need(where(k, x, r), "bad reference");
+    return r;
+  }
+  FrameRef holder(int k, u32 x) {  // the frame that has this object, and its SHA-1
+    FrameRef r;
+    if (k == BLOB && x >= packed && where(EDIT, x, r)) return r;
+    return where(k, x);
   }
   Frame &frame(int k, u32 x) {
-    need(!woven(k, x), "bad reference");
     if (last[k] && x >= last[k]->first && x - last[k]->first < last[k]->n) return *last[k];
     FrameRef r = where(k, x);
     auto &p = fc[u64(k) << 32 | r.first];
-    if (!p) p.reset(new Frame(k, r.first, r.n, read(r.off, r.len)));
+    if (!p) p.reset(new Frame(k, r.first, r.n, read(r.off, r.len), trees0));
     last[k] = p.get();
     return *p;
   }
@@ -193,19 +226,28 @@ struct Archive {
   void prepare(int k, vector<u32> xs) {  // unpacks the frames of these objects, on several threads
     if (k == BLOB) {
       vector<u32> l;
-      for (u32 x : xs)
-        if (!woven(k, x)) l.push_back(x);
-      if (l.size()) {
-        binaries(l);
-        xs.erase(std::remove_if(xs.begin(), xs.end(), [&](u32 x) { return !woven(k, x); }), xs.end());
+      size_t n = 0;
+      for (u32 x : xs) {
+        while (!woven(x) && x != ~0u) {
+          Edits *e = edits(x);
+          if (!e) {
+            l.push_back(x);
+            break;
+          }
+          u32 b = e->one[x - e->first].base;
+          x = b == x ? ~0u : b;
+        }
+        if (woven(x)) xs[n++] = x;
       }
+      xs.resize(n);
+      if (l.size()) binaries(l);
     }
     std::sort(xs.begin(), xs.end());
     vector<FrameRef> r;
     for (u32 x : xs)
       if (r.empty() || x - r.back().first >= r.back().n) r.push_back(where(k, x));
     r.erase(std::remove_if(r.begin(), r.end(),
-                           [&](const FrameRef &q) { return woven(k, q.first) ? !!wc[q.first] : !!fc[u64(k) << 32 | q.first]; }),
+                           [&](const FrameRef &q) { return k == BLOB ? !!wc[q.first] : !!fc[u64(k) << 32 | q.first]; }),
             r.end());
     vector<string_view> z(r.size());
     vector<std::unique_ptr<Frame>> f(r.size());
@@ -213,42 +255,109 @@ struct Archive {
     u64 work = 0;
     for (size_t i = 0; i < r.size(); i++) z[i] = read(r[i].off, r[i].len), work += full_size(z[i]);
     parallel(r.size(), [&](size_t i) {
-      if (woven(k, r[i].first)) w[i].reset(new Weave(r[i].first, r[i].n, z[i]));
-      else f[i].reset(new Frame(k, r[i].first, r[i].n, z[i]));
+      if (k == BLOB) w[i].reset(new Weave(r[i].first, r[i].n, z[i]));
+      else f[i].reset(new Frame(k, r[i].first, r[i].n, z[i], trees0));
     }, work);
     for (size_t i = 0; i < r.size(); i++)
       if (w[i]) wc[r[i].first] = std::move(w[i]);
       else fc[u64(k) << 32 | r[i].first] = std::move(f[i]);
   }
-  // ---- binary files: a number from packed on. Every one has a frame of its own: distance to its base, zstd frame with the base before it
+  // ---- binary files. Every one has a frame of its own: distance to its base, then one zstd frame with the base before it,
+  // or a zero byte and several of them, each with its own stretch of the base
   struct Whole {
     const char *p = nullptr;
     u64 n = 0;
     u32 slot = ~0u;
   };
+  struct Part {
+    string_view z;
+    u64 at, n, from, len;
+  };  // zstd frame; place and length in the file; stretch of the base
+  static u32 take_parts(string_view s, vector<Part> &p, u64 &n) {  // distance to the base, parts, length of the file
+    In in(s);
+    u32 d = in.v32();
+    n = 0;
+    if (in.p < in.e && !*in.p) {
+      in.p++;
+      u32 c = in.v32();
+      need(c && c <= u64(in.e - in.p), "bad frame");
+      vector<u32> z;
+      while (c--) {
+        z.push_back(in.v32());
+        Part q{{}, n, in.v32(), in.v32(), in.v32()};
+        n += q.n;
+        p.push_back(q);
+      }
+      for (size_t i = 0; i < z.size(); i++) p[i].z = in.take(z[i]), need(full_size(p[i].z) == p[i].n, "bad frame");
+      need(in.p == in.e, "bad frame");
+    } else {
+      Part q{in.take(in.e - in.p), 0, 0, 0, ~0ull};
+      n = q.n = full_size(q.z);
+      p.push_back(q);
+    }
+    need(n < 1ull << 31, "file too long");
+    return d;
+  }
+  i64 boxed(u32 x) {  // a file that is kept as an original of its own, taken apart: its number in the list of originals; -1: this is not one
+    FrameRef r;
+    if (x < packed || !where(BLOB, x, r) || r.len < 3) return -1;
+    string_view z = read(r.off, r.len);
+    if (z[0] || z[1] != 1) return -1;
+    In in(z.substr(2));
+    u32 k = in.v32();
+    need(in.p == in.e, "bad frame");
+    return k;
+  }
+  int depth = 0;                                      // an archive opened to get a file for another one
+  std::function<bool(u32, string &)> box_known;  // for an addition, which has such a file in memory
+  string unbox(u32 k) {
+    string s;
+    if (box_known && box_known(k, s)) return s;
+    need(depth < 2, "bad frame");
+    return original_inside(*this, k);
+  }
   std::unordered_map<u32, Whole> lone;
   Room lone_room;
   u64 lone_size = 0;
   void binaries(vector<u32> xs) {  // unpacks these files and everything they lean on, on several threads
     struct Job {
       u32 x, base;
-      string_view z;
+      vector<Part> z;
       Whole w;
     };
+    auto keep = [&](u32 x, const string &s) {
+      Whole w;
+      w.p = lone_room.get(s.size() + 1);
+      w.n = s.size();
+      lone_size += w.n;
+      memcpy((char *)w.p, s.data(), s.size());
+      lone[x] = w;
+    };
+    vector<std::pair<u32, u32>> box;  // files that have to be put together: side by side
+    for (u32 x : xs)
+      if (!lone.count(x) && !texty(x))
+        if (i64 k = boxed(x); k >= 0) box.push_back({x, u32(k)});
+    std::sort(box.begin(), box.end());
+    box.erase(std::unique(box.begin(), box.end()), box.end());
+    vector<string> back(box.size());
+    parallel(box.size(), [&](size_t i) { back[i] = unbox(box[i].second); });
+    for (size_t i = 0; i < box.size(); i++) keep(box[i].first, back[i]), string().swap(back[i]);
     vector<vector<Job>> level;  // by the length of the way to a file without a base
     std::unordered_map<u32, u32> deep;
     for (u32 x : xs) {
       vector<Job> way;
       while (!lone.count(x) && !deep.count(x)) {
-        need(!woven(BLOB, x), "bad reference");
+        if (texty(x)) {  // a text as a base
+          keep(x, text(BLOB, x));
+          break;
+        }
         FrameRef r = where(BLOB, x);
         need(r.n == 1, "bad page");
-        In in(read(r.off, r.len));
-        u32 d = in.v32();
-        need(d <= x - packed && way.size() < 1000, "bad base");
-        Job j{x, x - d, in.take(in.e - in.p), {}};
-        j.w.n = full_size(j.z);
-        way.push_back(j);
+        Job j{x, 0, {}, {}};
+        u32 d = take_parts(read(r.off, r.len), j.z, j.w.n);
+        need(d <= x && way.size() < 1000, "bad base");
+        j.base = x - d;
+        way.push_back(std::move(j));
         if (!d) break;
         x -= d;
       }
@@ -256,7 +365,7 @@ struct Archive {
       for (size_t i = way.size(); i--; k++) {
         deep[way[i].x] = k;
         if (level.size() <= k) level.resize(k + 1);
-        level[k].push_back(way[i]);
+        level[k].push_back(std::move(way[i]));
       }
     }
     // a file nobody asked for is needed only until the files on it are unpacked: its room is used again
@@ -269,6 +378,7 @@ struct Archive {
     std::unordered_map<u32, Spare> kept;
     for (auto &l : level) {
       u64 all = 0;
+      vector<std::pair<Job *, Part *>> work;
       for (auto &j : l) {
         u64 n = j.w.n + 64;
         size_t q = 0;
@@ -279,16 +389,20 @@ struct Archive {
         j.w.p = y.p;
         all += j.w.n;
         if (!asked.count(j.x)) kept[j.x] = y;
+        for (auto &p : j.z) work.push_back({&j, &p});
       }
-      parallel(l.size(), [&](size_t i) {
-        Job &j = l[i];
+      parallel(work.size(), [&](size_t i) {
+        const Job &j = *work[i].first;
+        const Part &p = *work[i].second;
         ZSTD_DCtx *c = unzipper();
         if (j.base != j.x) {
           const Whole &b = lone.at(j.base);
-          need(!ZSTD_isError(ZSTD_DCtx_refPrefix(c, b.p, b.n)), "zstd failed");
+          u64 len = p.len == ~0ull ? b.n : p.len;
+          need(p.from <= b.n && len <= b.n - p.from, "bad base");
+          need(!ZSTD_isError(ZSTD_DCtx_refPrefix(c, b.p + p.from, len)), "zstd failed");
         }
-        size_t k = ZSTD_decompressDCtx(c, (char *)j.w.p, j.w.n, j.z.data(), j.z.size());
-        need(!ZSTD_isError(k) && k == j.w.n, "frame damaged");
+        size_t k = ZSTD_decompressDCtx(c, (char *)j.w.p + p.at, p.n, p.z.data(), p.z.size());
+        need(!ZSTD_isError(k) && k == p.n, "frame damaged");
       }, all);
       for (auto &j : l) lone[j.x] = j.w;
       if (&l != &level.front())
@@ -303,8 +417,18 @@ struct Archive {
     const Whole &w = lone.at(x);
     return {w.p, w.n};
   }
-  // ---- files of the first packing
-  bool woven(int k, u32 x) const { return k == BLOB && x < packed; }
+  u32 steps(u32 x) {  // files that have to be unpacked before this binary one
+    for (u32 n = 0;; n++) {
+      if (woven(x) || edits(x) || boxed(x) >= 0) return n;
+      FrameRef r = where(BLOB, x);
+      u32 d = In(read(r.off, r.len)).v32();
+      need(d <= x, "bad base");
+      if (!d) return n;
+      x -= d;
+    }
+  }
+  // ---- texts: files of the first packing, and those that were added as edits
+  bool woven(u32 x) const { return x < packed; }
   struct Slot5 {
     FrameRef r;
     const char *p = nullptr;
@@ -316,7 +440,10 @@ struct Archive {
   vector<Slot5> slots;
   std::unordered_map<u64, u32> slot_of;
   std::unordered_map<u32, std::unique_ptr<Weave>> wc;
+  vector<std::unique_ptr<Edits>> ec;
   Weave *wlast = nullptr;
+  Weave::Work wwork;
+  Edits *elast = nullptr;
   Room room;
   Weave &weave(u32 x) {
     if (wlast && x >= wlast->first && x - wlast->first < wlast->n) return *wlast;
@@ -325,6 +452,49 @@ struct Archive {
     if (!p) p.reset(new Weave(r.first, r.n, read(r.off, r.len)));
     return *(wlast = p.get());
   }
+  struct Looked {
+    const Weave::Fam *f;
+    vector<Weave::Hit> h;
+  };
+  std::unordered_map<u32, Looked> looked;  // files whose blocks are found already
+  void look_up(const vector<u32> &xs) {  // finds the blocks of these files on several threads: a frame of numbers tells of all versions, and every file goes through those of its family. Call prepare() first
+    struct Job {
+      Weave *w;
+      u32 x, runs;
+      Looked *to;
+    };
+    vector<Job> l;
+    u64 work = 0;
+    for (u32 x : xs)
+      if (woven(x)) {
+        auto i = looked.emplace(x, Looked{nullptr, {}});
+        if (!i.second) continue;
+        Weave &w = weave(x);
+        l.push_back({&w, x, w.family(x - w.first).run_n, &i.first->second});
+        work += l.back().runs * 4ull;
+      }
+    std::sort(l.begin(), l.end(), [](const Job &a, const Job &b) { return a.runs > b.runs; });
+    parallel(l.size(), [&](size_t i) {
+      static thread_local Weave::Work room;
+      const Job &j = l[i];
+      size_t k = j.w->blocks(j.x - j.w->first, j.to->f, room);
+      j.to->h.assign(room.hits.get(), room.hits.get() + k);
+    }, work);
+  }
+  vector<Edits *> el;  // the frames of added texts that are unpacked, in the order of their numbers
+  Edits *edits(u32 x) {  // the frame of an added text; null: this file is not one
+    if (elast && x >= elast->first && x - elast->first < elast->n) return elast;
+    if (x < packed) return nullptr;
+    auto i = std::upper_bound(el.begin(), el.end(), x, [](u32 a, const Edits *e) { return a < e->first; });
+    if (i != el.begin() && x - i[-1]->first < i[-1]->n) return elast = i[-1];
+    FrameRef r;
+    if (!where(EDIT, x, r)) return nullptr;
+    ec.emplace_back(new Edits(r.first, r.n, read(r.off, r.len)));
+    elast = ec.back().get();
+    el.insert(i, elast);
+    return elast;
+  }
+  bool texty(u32 x) { return woven(x) || edits(x); }
   u32 slot_at(u64 at) {
     FrameRef r = where(TEXT, at);
     auto i = slot_of.emplace(r.first, u32(slots.size()));
@@ -336,31 +506,141 @@ struct Archive {
     u32 slot;
   };
   vector<Now> now;  // of every part of a family: the frame it is in at the moment
-  u64 pieces(Weave &w, u32 x, vector<Piece> &v) {  // appends the pieces of a file, returns its length
+  void look(Now &q, u64 at) {
+    if (at >= q.from && at < q.to) return;
+    q.slot = slot_at(at);
+    const FrameRef &r = slots[q.slot].r;
+    q.from = r.first;
+    q.to = r.first + r.n;
+  }
+  struct Span {
+    u64 at, n;
+  };  // a stretch of the text space
+  // An edited text = stretches of its base and new ones; of a base that is edited itself, stretches of its own base; and so on. Neighbouring steps are put together
+  // in pairs, then pairs of pairs, so a long way costs little more than a short one
+  static const u64 OF_BASE = 1ull << 62, REST = 1ull << 40;  // a stretch of the base, at + OF_BASE; up to its end
+  struct Step {
+    size_t from, to;
+    int rank;
+  };
+  vector<Span> line;
+  vector<Step> step;
+  void fold() {  // the last two steps become one
+    const Step in = step[step.size() - 2], out = step.back();
+    const size_t start = line.size();
+    auto put = [&](u64 at, u64 n) {
+      if (line.size() > start && line.back().at + line.back().n == at) line.back().n += n;
+      else line.push_back({at, n});
+    };
+    size_t p = in.from;
+    u64 at = 0;  // place of stretch p in the text it is a part of
+    for (size_t i = out.from; i < out.to; i++) {
+      Span x = line[i];
+      if (x.at < OF_BASE) {
+        put(x.at, x.n);
+        continue;
+      }
+      u64 from = x.at - OF_BASE, left = x.n;
+      while (left) {
+        while (p < in.to && at + line[p].n <= from) at += line[p++].n;
+        if (p == in.to) {
+          need(left >= REST / 2, "bad edit");
+          break;
+        }
+        const Span y = line[p];
+        u64 skip = from - at, n = std::min(left, y.n - skip);
+        if (left >= REST / 2 && y.n >= REST / 2) n = left;  // the rest of the rest
+        put(y.at + skip, n);
+        from += n;
+        left -= n;
+      }
+    }
+    std::copy(line.begin() + start, line.end(), line.begin() + in.from);
+    line.resize(in.from + (line.size() - start));
+    step.pop_back();
+    step.back() = {in.from, line.size(), in.rank + 1};
+  }
+  const vector<Span> &spans(u32 x) {  // of an added text: where its bytes are
+    vector<std::pair<const Edits *, u32>> way;
+    line.clear();
+    step.clear();
+    for (;;) {
+      const Edits *e = edits(x);
+      if (!e) {
+        need(woven(x), "bad base");
+        Weave &w = weave(x);
+        const Weave::Fam *f;
+        size_t k = w.blocks(x - w.first, f, wwork);
+        for (const Weave::Hit *h = wwork.hits.get(), *t = h + k; h < t; h++)
+          if (line.size() && line.back().at + line.back().n == h->at) line.back().n += h->n;
+          else line.push_back({h->at, h->n});
+        break;
+      }
+      way.push_back({e, x - e->first});
+      u32 q = e->one[x - e->first].base;
+      if (q == x) break;
+      x = q;
+    }
+    step.push_back({0, line.size(), 100});
+    for (size_t i = way.size(); i--;) {
+      const Edits &e = *way[i].first;
+      const Edits::Hunk *h = e.h.data() + e.one[way[i].second].hunk, *t = e.h.data() + e.one[way[i].second + 1].hunk;
+      u64 text = e.one[way[i].second].text, at = 0;
+      size_t from = line.size();
+      for (; h < t; h++) {
+        if (h->keep) line.push_back({OF_BASE + at, h->keep});
+        at += u64(h->keep) + h->del;
+        if (h->ins) line.push_back({text, h->ins}), text += h->ins;
+      }
+      line.push_back({OF_BASE + at, REST});
+      step.push_back({from, line.size(), 0});
+      while (step.size() > 2 && step[step.size() - 2].rank == step.back().rank) fold();
+    }
+    while (step.size() > 1) fold();
+    return line;
+  }
+  u64 pieces(u32 x, vector<Piece> &v) {  // appends the pieces of a text, returns its length
     u64 z = 0;
     size_t v0 = v.size();
-    const Weave::Fam *f;
-    size_t k = w.blocks(x - w.first, f);
-    now.assign(f->parts, Now{1, 0, 0});
-    for (const Weave::Hit *h = w.hits.get(), *e = h + k; h < e; h++) {
-      Now &q = now[h->part];
-      if (h->at < q.from || h->at >= q.to) {
-        q.slot = slot_at(h->at);
-        const FrameRef &r = slots[q.slot].r;
-        q.from = r.first;
-        q.to = r.first + r.n;
+    auto put = [&](Now &q, u64 at, u64 n) {
+      look(q, at);
+      need(n && n <= q.to - at, "bad block");
+      u32 off = at - q.from;
+      z += n;
+      if (v.size() > v0 && v.back().slot == q.slot && v.back().off + v.back().n == off) v.back().n += n;
+      else v.push_back({q.slot, off, u32(n)});
+    };
+    if (woven(x)) {
+      const Weave::Fam *f;
+      const Weave::Hit *h, *e;
+      if (auto i = looked.find(x); i != looked.end()) f = i->second.f, h = i->second.h.data(), e = h + i->second.h.size();
+      else {
+        Weave &w = weave(x);
+        size_t k = w.blocks(x - w.first, f, wwork);
+        h = wwork.hits.get(), e = h + k;
       }
-      need(h->n && h->n <= q.to - h->at, "bad block");
-      u32 off = h->at - q.from;
-      z += h->n;
-      if (v.size() > v0 && v.back().slot == q.slot && v.back().off + v.back().n == off) v.back().n += h->n;
-      else v.push_back({q.slot, off, h->n});
+      now.assign(f->parts, Now{1, 0, 0});
+      for (; h < e; h++) put(now[h->part], h->at, h->n);
+    } else {
+      Now q[8];  // the frames of the last pieces
+      for (Now &y : q) y = {1, 0, 0};
+      for (Span s : spans(x))
+        while (s.n) {
+          size_t i = 0;
+          while (i < 7 && !(s.at >= q[i].from && s.at < q[i].to)) i++;
+          look(q[i], s.at);
+          std::rotate(q, q + i, q + i + 1);
+          u64 n = std::min(s.n, q[0].to - s.at);
+          put(q[0], s.at, n);
+          s.at += n;
+          s.n -= n;
+        }
     }
     need(z < 1u << 31, "text too long");
     return z;
   }
   u64 parts(u32 x, vector<Piece> &v) {  // pieces of any file: of a binary one the whole
-    if (woven(BLOB, x)) return pieces(weave(x), x, v);
+    if (texty(x)) return pieces(x, v);
     string_view s = binary(x);
     Whole &w = lone.at(x);
     if (w.slot == ~0u) {
@@ -371,7 +651,7 @@ struct Archive {
       q.p = s.data();
       q.got = q.want = s.size();
     }
-    v.push_back({w.slot, 0, u32(s.size())});
+    if (s.size()) v.push_back({w.slot, 0, u32(s.size())});
     return s.size();
   }
   // unpacks these slots, on several threads. sure: whole frames, with their checksums; otherwise only as far as wanted, for callers that compare SHA-1
@@ -407,7 +687,7 @@ struct Archive {
     }
   }
   u64 fetch(u32 x, vector<Piece> &v, bool sure = true) {  // pieces of one file, unpacked
-    u64 z = pieces(weave(x), x, v);
+    u64 z = pieces(x, v);
     vector<u32> l;
     for (auto &p : v) {
       Slot5 &s = slots[p.slot];
@@ -417,230 +697,42 @@ struct Archive {
     load(l, sure);
     return z;
   }
-  size_t woven_text(u32 x, string &s) {
-    vector<Piece> v;
-    u64 z = fetch(x, v);
-    s.reserve(s.size() + z);
-    for (auto &p : v) s.append(slots[p.slot].p + p.off, p.n);
-    return z;
-  }
-  u64 woven_cost(u32 x) {  // bytes that are unpacked for this file
-    vector<Piece> v;
-    Weave &w = weave(x);
-    pieces(w, x, v);
-    std::set<u32> l;
-    for (auto &p : v) l.insert(p.slot);
-    u64 z = w.raw.size();
-    for (u32 i : l) z += slots[i].r.n;
-    return z;
-  }
   Sha sha(int k, u32 x) {
-    FrameRef r = where(k, x);
+    FrameRef r = holder(k, x);
     string_view s = read(r.off + r.len + (x - r.first) * 20ull, 20);
     Sha h;
     memcpy(h.data(), s.data(), 20);
     return h;
   }
   template <class F> void all_sha(int k, F f) {
-    for (size_t i = 0; i < pages[k].size(); i++)
-      for (auto &r : page(k, i)) {
-        string_view s = read(r.off + r.len, r.n * 20ull);
-        for (u32 j = 0; j < r.n; j++) f(r.first + j, (const u8 *)&s[j * 20ull]);
-      }
+    for (int l : {k, int(EDIT)})
+      if (l == k || k == BLOB)
+        for (size_t i = 0; i < pages[l].size(); i++)
+          for (auto &r : page(l, i)) {
+            string_view s = read(r.off + r.len, r.n * 20ull);
+            for (u32 j = 0; j < r.n; j++) f(r.first + j, (const u8 *)&s[j * 20ull]);
+          }
   }
 
-  // ---- texts (blobs and tags). far: distinct other frames passed on the way to the text, with their sizes
-  Lines lines(int k, u32 x, std::map<void *, u64> *far = nullptr) {
-    Frame &f = frame(k, x);
-    f.ready(x - f.first);
-    vector<u32> path;
-    vector<Run> v;
-    if (far) (*far)[&f] = f.raw.size();
-    for (u32 i = x - f.first;;) {
-      path.push_back(i);
-      u32 d = f.dist(i);
-      if (!d) break;
-      if (d <= i) {
-        i -= d;
-        continue;
-      }
-      if (woven(k, f.first + i - d)) {  // a file of the first packing
-        string t;
-        if (far) (*far)[(void *)(2 * size_t(f.first + i - d) + 1)] = woven_cost(f.first + i - d);
-        woven_text(f.first + i - d, t);
-        if (t.empty()) break;
-        if (t.back() != '\n') t += '\n';
-        u32 c = std::count(t.begin(), t.end(), '\n');
-        char *m = f.mem.get(t.size() + 4 * (c + 2));
-        memcpy(m, t.data(), t.size());
-        v.push_back({c, f.add_outer(m, t.size(), c)});
-        break;
-      }
-      Lines b = lines(k, f.first + i - d, far);
-      u32 lines_n = 0;
-      u64 z = 0;
-      for (auto &q : b.second) lines_n += q.n;
-      if (!lines_n) break;  // the base lies in another frame: its text comes here as one more stretch of lines
-      vector<Line> parts;
-      spans(b, [&](Line q) {
-        parts.push_back(q);
-        z += q.n;
-      });
-      need(z < 1u << 31, "text too long");
-      char *m = f.mem.get(z + 4 * (lines_n + 2));
-      char *w = m;
-      for (auto &q : parts) memcpy(w, q.p, q.n), w += q.n;
-      v.push_back({lines_n, f.add_outer(m, z, lines_n)});
-      break;
-    }
-    while (path.size()) {  // from the first text on, the hunks of every version are applied in place
-      u32 i = path.back();
-      path.pop_back();
-      const Frame::Hunk *h = f.h.data() + f.at[i], *e = f.h.data() + f.at[i + 1];
-      u32 lit = f.lits[i];
-      size_t p = 0;
-      u32 off = 0;  // place: run p, line off in it
-      for (; h < e; h++) {
-        u32 left = h->keep;
-        if (left)
-          for (u32 s; p + HOP <= v.size() && (s = sum(&v[p]) - off) <= left;) left -= s, p += HOP, off = 0;
-        while (left) {
-          need(p < v.size(), "bad hunk");
-          u32 m = v[p].n - off;
-          if (left < m) {
-            off += left;
-            break;
-          }
-          left -= m;
-          p++;
-          off = 0;
-        }
-        u32 a0 = 0, a1 = 0;
-        size_t q = p;
-        u32 qo = off;
-        if (h->del) {
-          need(p < v.size(), "bad hunk");
-          a0 = v[p].id + off;
-          left = h->del;
-          while (left) {
-            need(q < v.size(), "bad hunk");
-            u32 m = v[q].n - qo;
-            if (left < m) {
-              qo += left;
-              a1 = v[q].id + qo - 1;
-              break;
-            }
-            a1 = v[q].id + v[q].n - 1;
-            left -= m;
-            q++;
-            qo = 0;
-          }
-        }
-        Run r[5];
-        int c = 0;
-        if (off) r[c++] = {off, v[p].id};
-        u32 n = h->ins, l = lit;
-        lit += n;
-        bool tail = false;
-        Run last{};
-        if (n && (h->pre || h->suf)) {  // the first and the last new line borrow their ends from the first and the last deleted line
-          bool one = n == 1;
-          if (h->pre) {
-            r[c++] = {1, Frame::EXTRA + u32(f.extra.size())};
-            f.extra.push_back({a0, l, a1, h->pre, one ? h->suf : 0, 0});
-            l++;
-            n--;
-          }
-          if (h->suf && n) {
-            last = {1, Frame::EXTRA + u32(f.extra.size())};
-            tail = true;
-            f.extra.push_back({0, l + n - 1, a1, 0, h->suf, 0});
-            n--;
-          }
-        }
-        if (n) r[c++] = {n, l};
-        if (tail) r[c++] = last;
-        size_t at = p + c;
-        if (qo) {
-          r[c++] = {v[q].n - qo, v[q].id + qo};
-          q++;
-        }
-        if (q == p) v.insert(v.begin() + p, r, r + c);
-        else if (q - p >= size_t(c)) {
-          std::copy(r, r + c, v.begin() + p);
-          v.erase(v.begin() + p + c, v.begin() + q);
-        } else {
-          size_t had = q - p;
-          std::copy(r, r + had, v.begin() + p);
-          v.insert(v.begin() + q, r + had, r + c);
-        }
-        p = at;
-        off = 0;
-      }
-    }
-    return {&f, std::move(v)};
-  }
-  template <class F> static void spans(Lines &l, F out) {  // stretches of memory that make up the text
-    Frame &f = *l.first;
-    Line r{nullptr, 0};
-    auto put = [&](Line q) {
-      if (r.p + r.n == q.p) r.n += q.n;
-      else {
-        if (r.n) out(r);
-        r = q;
-      }
-    };
-    for (auto &a : l.second)
-      if (a.id < Frame::EXTRA) put({f.col[L_TEXT].data() + f.ls[a.id], f.ls[a.id + a.n] - f.ls[a.id]});
-      else if (a.id >= Frame::OUTER) {
-        auto &q = f.outer_of(a.id);
-        u32 i = a.id - q.id;
-        put({q.p + q.ls[i], q.ls[i + a.n] - q.ls[i]});
-      } else
-        for (u32 j = 0; j < a.n; j++) put(f.line(a.id + j));
-    if (r.n) out(r);
-  }
-  string text(int k, u32 x, bool whole = false) {
+  string text(int k, u32 x) {  // a file
+    need(k == BLOB, "bad reference");
     string s;
-    text(k, x, s, whole);
+    if (texty(x)) {
+      vector<Piece> v;
+      s.reserve(fetch(x, v));
+      for (auto &p : v) s.append(slots[p.slot].p + p.off, p.n);
+      return s;
+    }
+    if (lone_size > 256u << 20 && slots.empty()) lone.clear(), lone_room = Room(), lone_size = 0;  // many files one after another: not all of them stay
+    s = binary(x);
     return s;
-  }                                                           // whole: with the newline that a text without one was given
-  size_t text(int k, u32 x, string &s, bool whole = false) {  // appends the text
-    if (woven(k, x)) {
-      size_t z = woven_text(x, s);
-      if (whole && z && s.back() != '\n') s += '\n', z++;
-      return z;
-    }
-    if (k == BLOB) {
-      if (lone_size > 256u << 20 && slots.empty()) lone.clear(), lone_room = Room(), lone_size = 0;  // many files one after another: not all of them stay
-      string_view d = binary(x);
-      s += d;
-      return d.size();
-    }
-    Lines l = lines(k, x);
-    size_t s0 = s.size();
-    Frame &f = *l.first;
-    vector<Line> parts;
-    size_t z = 0;
-    spans(l, [&](Line q) {
-      parts.push_back(q);
-      z += q.n;
-    });
-    s.reserve(s0 + z);
-    for (auto &q : parts) s.append(q.p, q.n);
-    if (f.flag(x - f.first)) {
-      need(s.size() > s0, "bad text");
-      if (!whole) s.pop_back();
-    }
-    return s.size() - s0;
   }
   // ---- trees
-  vector<Entry> tree(u32 x, std::map<void *, u64> *far = nullptr) {
+  vector<Entry> tree(u32 x) {
     Frame &f = frame(TREE, x);
     f.ready(x - f.first);
     vector<u32> path;
     vector<Entry> v, w;
-    if (far) (*far)[&f] = f.raw.size();
     for (u32 i = x - f.first;;) {
       path.push_back(i);
       u32 d = f.dist(i);
@@ -649,7 +741,7 @@ struct Archive {
         i -= d;
         continue;
       }
-      v = tree(f.first + i - d, far);
+      v = tree(f.first + i - d);
       break;
     }
     while (path.size()) {
@@ -658,19 +750,19 @@ struct Archive {
       size_t a = f.at[i], e = f.at[i + 1], at = 0;
       int moves = 0;
       if (e - a > 3)
-        for (size_t q = a; q < e; q++) moves += f.ops[q].v % 3 != 0;
+        for (size_t q = a; q < e; q++) moves += f.ops[q].what == 1 || f.ops[q].what == 2;
       bool re = moves > 3;
       if (re) w.clear();
       for (size_t q = a; q < e; q++) {
         const Frame::Op &p = f.ops[q];
-        u32 keep = p.v / 3, what = p.v % 3;
-        need(at + keep + (what < 2) <= v.size(), "bad tree");
+        u32 keep = p.keep, what = p.what;
+        need(at + keep + (what != 2) <= v.size(), "bad tree");
         if (re) w.insert(w.end(), v.begin() + at, v.begin() + at + keep);
         at += keep;
-        if (what == 0) {
+        if (what == 0 || what > 2) {
           Entry &y = v[at];
-          i64 r = y.ref + p.d;
-          need(y.to >= 0 && r >= 0 && r < 1ll << 31, "bad reference");
+          i64 r = what ? p.d : i64(y.ref) + p.d;
+          need(y.to >= 0 && (!what || y.to == (what == 4 ? TREE : BLOB)) && r >= 0 && r < 1ll << 31, "bad reference");
           y.ref = r;
           if (re) w.push_back(y);
           at++;
@@ -702,7 +794,7 @@ struct Archive {
 
   // ---- whole objects as git has them. S: SHA of an object, by kind and number
   template <class S> string object(int k, u32 x, S sha_of) {
-    if (k == BLOB || k == TAG) return text(k, x);
+    if (k == BLOB) return text(k, x);
     string s;
     auto put = [&](int kk, u32 y) {
       Sha h = sha_of(kk, y);
@@ -736,47 +828,6 @@ struct Archive {
     who("committer ", c.committer);
     s += c.text;
     return s;
-  }
-  // ---- names and versions
-  vector<Name> names() {
-    vector<Name> r;
-    if (!names_at.len) return r;
-    string_view z = read(names_at.off, names_at.len);
-    need(crc32(z) == names_at.crc, "names damaged");
-    In in(unzip(z, name_mem));
-    while (in.p < in.e) {
-      Name n;
-      n.name = in.until(0);
-      n.kind = in.v32();
-      need(n.kind < KINDS, "bad name");
-      n.number = in.v32();
-      n.commit = i64(in.v()) - 1;
-      need(n.number < count[n.kind] && n.commit < i64(count[COMMIT]), "bad name");
-      r.push_back(n);
-    }
-    return r;
-  }
-  u32 version(const string &v) {  // name, or SHA of a commit (4 digits or more)
-    for (auto &n : names())
-      if (n.name == v) {
-        need(n.commit >= 0, "this name does not lead to a commit");
-        return n.commit;
-      }
-    string h = v;
-    for (char &c : h) c = tolower(c);
-    need(h.size() >= 4 && h.size() <= 40 && h.find_first_not_of("0123456789abcdef") == string::npos, "no such version");
-    i64 got = -1;
-    Sha lo;
-    string p = h + string(40 - h.size(), '0');
-    unhex(p, lo);
-    size_t whole = h.size() / 2;
-    all_sha(COMMIT, [&](u32 i, const u8 *s) {
-      if (memcmp(s, lo.data(), whole) || (h.size() & 1 && (s[whole] ^ lo[whole]) >> 4)) return;
-      need(got < 0, "short SHA fits several commits");
-      got = i;
-    });
-    need(got >= 0, "no such version");
-    return got;
   }
   // tree of a commit, and its time as git archive takes it; a commit that is kept as is gives them in its text
   std::pair<u32, i64> top(u32 n) {
@@ -823,7 +874,7 @@ struct Archive {
     Entry e = find(v, path);
     need(e.to == BLOB, "this path is not a file");
     kept.clear();
-    if (woven(BLOB, e.ref)) {
+    if (texty(e.ref)) {
       vector<Piece> p;
       u64 z = fetch(e.ref, p, false);
       if (p.size() == 1) {
@@ -849,5 +900,14 @@ struct Archive {
     return h.end();
   }
   void check(int k, u32 x, string_view s) { need(git_sha(k, s) == sha(k, x), "object damaged: SHA-1 differs"); }
+};
+struct Borrow {  // an archive that reads a state of a file somebody else has open
+  Archive &a;
+  Borrow(Archive &x, int fd, u64 size, const Slot &s) : a(x) {
+    a.f.fd = fd;
+    a.size = size;
+    a.root(s);
+  }
+  ~Borrow() { a.f.fd = -1; }
 };
 }  // namespace dva

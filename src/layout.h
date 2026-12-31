@@ -251,6 +251,7 @@ struct Grouper {
   struct Part {
     vector<u32> l;
     Bits by;
+    vector<std::pair<u32, double>> born;  // commit -> bytes that it is the first to need
     double z = 0, cost = 0;
     int to = -1;
     double win = 0;
@@ -296,6 +297,14 @@ struct Grouper {
       }
     }
     Part p;
+    std::map<u32, double> born;
+    for (u32 i : l)
+      for (u32 k = 0; k < c[i].by.size(); k++)
+        if (c[i].by[k]) {
+          born[k * 64 + __builtin_ctzll(c[i].by[k])] += c[i].z;
+          break;
+        }
+    p.born.assign(born.begin(), born.end());
     p.l = std::move(l);
     p.by = std::move(all);
     p.z = z;
@@ -303,7 +312,15 @@ struct Grouper {
     parts.push_back(std::move(p));
   }
   double win(const Part &a, const Part &b) const {  // in archive bytes
+    if (T.gmost && a.z + b.z > T.gmost) return 0;
     double z = std::min(a.z, b.z), save = z >= T.wtext ? 0 : T.gcold * (1 - std::exp(-z / T.gwarm));
+    if (T.gtwin > 0) {
+      double both = 0;
+      for (auto i = a.born.begin(), j = b.born.begin(); i != a.born.end() && j != b.born.end();)
+        if (i->first == j->first) both += std::min(i++->second, j++->second);
+        else i->first < j->first ? ++i : ++j;
+      save += both * T.gtwin / 100;
+    }
     return save - ((a.z + b.z + T.gone) * weight(a.by, b.by) - a.cost - b.cost) / commits / (T.gain / 10.);
   }
   void seek(size_t i) {
@@ -329,6 +346,9 @@ struct Grouper {
       p.l.insert(p.l.end(), q.l.begin(), q.l.end());
       vector<u32>().swap(q.l);
       Weaver::merge(p.by, q.by);
+      std::map<u32, double> born(p.born.begin(), p.born.end());
+      for (auto &x : q.born) born[x.first] += x.second;
+      p.born.assign(born.begin(), born.end());
       p.z += q.z;
       p.cost = (p.z + T.gone) * weight(p.by);
       vector<u32> again;
