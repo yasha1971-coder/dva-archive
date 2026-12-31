@@ -1,19 +1,31 @@
-// delta.h: how a new text or tree is written as edits of its base, and how a frame is put together (writing side of frame.h).
+// delta.h: how a new tree is written as edits of its base, how two texts are compared, and how a frame is put together (writing side of frame.h).
 #pragma once
 #include "read.h"
 
 namespace dva {
 struct Tune {                                                  // sizes in bytes before zstd
   u32 blob = 192 << 10, tree = 24 << 10, commit = 64 << 10;    // frames of a new archive
-  u32 ablob = 64 << 10, atree = 24 << 10, acommit = 64 << 10;  // frames that an addition goes on filling
-  u32 chain = 1200 << 10, tchain = 300 << 10, hop = 24 << 10;
-  u32 wnum = 16 << 10, wtext = 192 << 10, gleast = 4 << 10, gone = 8 << 10, gcold = 4 << 10, gwarm = 16 << 10, gain = 30, gsmall = 64 << 10, gpow = 10;  // first packing of files: numbers and text in a frame; grouping (layout.h)
-  int look = 24, wjoin = 64, wlong = 256, wpiece = 24, kin = 30, kinmost = 8;
+  u32 tchain = 300 << 10, hop = 24 << 10;                       // the way from a tree to its first base
+  u32 wnum = 16 << 10, wtext = 1024 << 10, gleast = 4 << 10, gone = 8 << 10, gcold = 4 << 10, gwarm = 16 << 10, gain = 300, gsmall = 64 << 10, gpow = 10;  // first packing of files: numbers and text in a frame; grouping (layout.h)
+  u32 atext = 1024 << 10;  // an addition: new text in a frame; the last frame is packed anew until it is full
+  u32 aslow = 192 << 10;   // a frame that is not full yet: above this size
+  u32 twin = 4 << 10;      // files of one release with so much new text are compared with each other
+  int afast = 17;          // this level
+  double astep = 1.08;     // an addition: the price of one step more on the way to a binary file
+  int adepth = 12;         // and the most steps
+  double gtwin = 6;        // first packing: two groups with text from the same release save this part of what they share by lying together, in percent
+  u32 gmost = 3072 << 10;  // first packing: a group that would be larger than this is not put together (0: no limit)
+  int look = 96, wjoin = 24, wlong = 80, wpiece = 8, kin = 30, kinmost = 16;
   u32 kinmin = 1000;
   int gap = 20000, sample = 1024;
-  int pdepth = 2;  // binary files: most steps to a file (patch.h)
-  int level = 19, join = 3, banks = 4, span = 512, mpre = 3, msuf = 4, page = 64;
-  Tune() {
+  double pstep = .003;   // binary files: the price of one step, as a part of the size of the file
+  int pdepth = 12;  // binary files: most steps to a file (patch.h)
+  int ashort = 48;  // an addition: a stretch of equal bytes between two edits is worth it from this length on
+  int level = 19;
+  bool small = false;  // pack --small
+  void smaller() { small = true, gain = 1000, wnum = 64 << 10; }
+  Tune(bool s = false) {
+    if (s) smaller();
     if (const char *e = getenv("DVA_TUNE")) {
       string s(e);
       size_t a = 0;
@@ -25,18 +37,22 @@ struct Tune {                                                  // sizes in bytes
         if (k == "blob") blob = v * 1024;
         else if (k == "tree") tree = v * 1024;
         else if (k == "commit") commit = v * 1024;
-        else if (k == "ablob") ablob = v * 1024;
-        else if (k == "atree") atree = v * 1024;
-        else if (k == "acommit") acommit = v * 1024;
-        else if (k == "chain") chain = v * 1024;
         else if (k == "tchain") tchain = v * 1024;
         else if (k == "hop") hop = v * 1024;
         else if (k == "wnum") wnum = v * 1024;
         else if (k == "wtext") wtext = v * 1024;
+        else if (k == "atext") atext = v * 1024;
+        else if (k == "aslow") aslow = v * 1024;
+        else if (k == "twin") twin = v * 1024;
+        else if (k == "afast") afast = v;
+        else if (k == "astep") astep = v;
+        else if (k == "adepth") adepth = v;
         else if (k == "gleast") gleast = v * 1024;
         else if (k == "gcold") gcold = v * 1024;
         else if (k == "gwarm") gwarm = v * 1024;
         else if (k == "gone") gone = v * 1024;
+        else if (k == "gtwin") gtwin = v;
+        else if (k == "gmost") gmost = v * 1024;
         else if (k == "gain") gain = v;
         else if (k == "gsmall") gsmall = v * 1024;
         else if (k == "gpow") gpow = v;
@@ -48,80 +64,44 @@ struct Tune {                                                  // sizes in bytes
         else if (k == "kinmost") kinmost = v;
         else if (k == "wlong") wlong = v;
         else if (k == "wpiece") wpiece = v;
-        else if (k == "banks") banks = v;
-        else if (k == "span") span = v;
         else if (k == "level") level = v;
+        else if (k == "ashort") ashort = v;
+        else if (k == "pstep") pstep = v;
         else if (k == "pdepth") pdepth = v;
-        else if (k == "join") join = v;
-        else if (k == "mpre") mpre = v;
-        else if (k == "msuf") msuf = v;
-        else if (k == "page") page = v;
         else throw Error("unknown setting");
       }
     }
   }
-  u32 limit(int k) const { return k == TREE ? tchain : chain; }
+  void adding() { wlong = 256, wpiece = small ? 16 : 24, wjoin = small ? 24 : 64; }  // an addition compares texts more coarsely: it has less time
   u32 fresh(int k) const { return k == TREE ? tree : k == COMMIT ? commit : blob; }
-  u32 grow(int k) const { return k == TREE ? atree : k == COMMIT ? acommit : ablob; }
 };
 
 // ---- texts
-struct Text {  // a text cut into lines; the last line always ends with a newline
-  string own;
+struct Text {  // a text cut into lines (layout.h)
   string_view s;
-  bool flag = false;
   vector<u32> at;
   vector<u64> h;
-  Text() {}
-  Text(string_view d) {
-    if (d.size() && d.back() != '\n') {
-      own.reserve(d.size() + 1);
-      own = d;
-      own += '\n';
-      s = own;
-      flag = true;
-    } else s = d;
-    at.resize(std::count(s.begin(), s.end(), '\n') + 1);
-    line_starts(s, at.data());
-    h.reserve(at.size());
-    for (size_t i = 0; i + 1 < at.size(); i++) h.push_back(hash(s.data() + at[i], at[i + 1] - at[i]));
-  }
-  Text(const Text &) = delete;
-  Text &operator=(const Text &) = delete;
-  Text(Text &&o) { *this = std::move(o); }
-  Text &operator=(Text &&o) {
-    flag = o.flag;
-    at = std::move(o.at);
-    h = std::move(o.h);
-    own = std::move(o.own);
-    s = flag ? string_view(own) : o.s;
-    return *this;
-  }
+  // Equal numbers are taken for equal lines, so every step has to spread every bit: pieces of packed programs differ in a few letters only, always the same distance apart
+  // (the hash of the version before gave one number to "=setTimeout)return setTimeout(e,0);if((T===D||!T)&&" and the same with (C===S||!C); such a pack ended with a failed self-check)
   static u64 hash(const char *p, size_t n) {
-    u64 x = n * 0x9E3779B97F4A7C15ull, y;
+    auto mix = [](u64 x) {
+      x = (x ^ x >> 32) * 0xD6E8FEB86659FD93ull;
+      x = (x ^ x >> 32) * 0x9E3779B97F4A7C15ull;
+      return x ^ x >> 32;
+    };
+    u64 x = mix(n), y;
     while (n >= 8) {
       memcpy(&y, p, 8);
-      x = (x ^ y) * 0xD6E8FEB86659FD93ull;
-      x ^= x >> 32;
+      x = mix(x ^ y);
       p += 8;
       n -= 8;
     }
     y = 0;
     memcpy(&y, p, n);
-    x = (x ^ y) * 0xD6E8FEB86659FD93ull;
-    return x ^ x >> 29;
+    return mix(x ^ y);
   }
   u32 lines() const { return h.size(); }
-  string_view line(u32 i) const { return s.substr(at[i], at[i + 1] - at[i]); }
   u32 span(u32 a, u32 b) const { return at[b] - at[a]; }
-};
-struct Delta {
-  u32 base = 0;
-  bool some = false, flag = false;
-  vector<Frame::Hunk> h;
-  string lit;
-  double cost = 0;
-  u64 raw() const { return lit.size() + h.size() * 6 + 4; }
 };
 struct Match {
   u32 a, b, n;
@@ -180,63 +160,6 @@ struct Differ {
     if (t.n) out->push_back(t);
   }
 };
-inline Delta diff(const Text *A, const Text &B, const Tune &T) {
-  Delta d;
-  d.flag = B.flag;
-  vector<Match> m;
-  static const Text none{string_view()};
-  if (!A) A = &none;
-  else d.some = true;
-  if (A->lines() && B.lines()) {
-    Differ x;
-    x.A = A;
-    x.B = &B;
-    x.out = &m;
-    x.run(0, A->lines(), 0, B.lines());
-  }
-  vector<Match> g;
-  for (auto &x : m) {
-    if (g.size() && g.back().a + g.back().n == x.a && g.back().b + g.back().n == x.b) g.back().n += x.n;
-    else {
-      if (g.size() && int(A->span(g.back().a, g.back().a + g.back().n)) <= T.join && g.back().b) g.pop_back();
-      g.push_back(x);
-    }
-  }
-  if (g.size() && int(A->span(g.back().a, g.back().a + g.back().n)) <= T.join && g.back().a + g.back().n < A->lines()) g.pop_back();
-  u32 a = 0, b = 0;
-  g.push_back({A->lines(), B.lines(), 0});
-  u32 keep = 0;
-  for (auto &x : g) {
-    Frame::Hunk h{keep, x.a - a, x.b - b, 0, 0};
-    if (h.del || h.ins) {
-      if (h.del && h.ins) {
-        string_view p = A->line(a), q = B.line(b);
-        u32 k = 0, z = std::min(p.size(), q.size()) - 1;
-        while (k < z && p[k] == q[k]) k++;
-        if (int(k) >= T.mpre) h.pre = k;
-        p = A->line(x.a - 1);
-        q = B.line(x.b - 1);
-        if (h.ins == 1) q.remove_prefix(h.pre);
-        z = std::min(p.size(), q.size());
-        k = 0;
-        while (k < z && p[p.size() - 1 - k] == q[q.size() - 1 - k]) k++;
-        if (int(k) >= T.msuf) h.suf = k;
-      }
-      if (h.ins) {
-        d.lit += B.s.substr(B.at[b] + h.pre, B.span(b, x.b) - h.pre - h.suf);
-        if (h.suf) d.lit += '\n';
-      }
-      d.h.push_back(h);
-      keep = 0;
-    }
-    keep += x.n;
-    a = x.a + x.n;
-    b = x.b + x.n;
-  }
-  d.cost = d.lit.size() * .3 + d.h.size() * 5;
-  return d;
-}
-
 // ---- trees
 struct TreeOp {
   u32 keep, what;
@@ -305,19 +228,7 @@ struct Cols {
     for (int i = 0; i < columns(kind); i++) s += c[i];
     return s;
   }
-  void add(const Delta &d) {
-    putv(c[L_HEAD], d.base);
-    putv(c[L_HEAD], d.h.size() * 2 + d.flag);
-    for (auto &h : d.h) {
-      putv(c[L_KEEP], h.keep);
-      putv(c[L_DEL], h.del);
-      putv(c[L_INS], h.ins);
-      if (h.del && h.ins) putv(c[L_TRIM], h.pre), putv(c[L_TRIM], h.suf);
-    }
-    c[L_TEXT] += d.lit;
-    n++;
-  }
-  void add(const TreeDelta &d) {
+  void add(const TreeDelta &d, bool late = false) {  // late: added to a finished archive, every reference is written against the one before it
     putv(c[T_HEAD], d.base);
     n++;
     if (d.raw) {
@@ -327,14 +238,17 @@ struct Cols {
     }
     putv(c[T_HEAD], d.ops.size() * 2);
     for (auto &o : d.ops) {
-      putv(c[T_OP], u64(o.keep) * 3 + o.what);
-      if (o.what == 0) putv(c[T_REF], zz(o.v));
+      putv(c[T_OP], late ? u64(o.keep) * 4 + (o.what == 0 && o.e.to == TREE ? 3 : o.what) : u64(o.keep) * 3 + o.what);
+      if (o.what == 0) {
+        if (late) putv(c[T_REF], zz(i64(o.e.ref) - last[o.e.to] - 1)), last[o.e.to] = o.e.ref;
+        else putv(c[T_REF], zz(o.v));
+      }
       if (o.what != 2) continue;
       c[T_NAME].append(o.e.s, o.e.n);
       c[T_NAME] += '\0';
       if (o.e.to < 0) c[T_NAME].append(o.e.s + o.e.n + 1, 20);
       else {
-        putv(c[T_REF], zz(i64(o.e.ref) - last[o.e.to]));
+        putv(c[T_REF], zz(i64(o.e.ref) - last[o.e.to] - late));
         last[o.e.to] = o.e.ref;
       }
     }

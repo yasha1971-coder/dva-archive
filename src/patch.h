@@ -2,6 +2,7 @@
 // Lines are of no use there, and a program built again differs a little everywhere: its versions must be compared byte by byte, and must see each other.
 #pragma once
 #include "delta.h"
+#include <numeric>
 
 namespace dva {
 inline string zip_on(string_view base, string_view s, int level) {  // one zstd frame; the base stands before the text as if it had just been packed
@@ -21,6 +22,35 @@ inline string zip_on(string_view base, string_view s, int level) {  // one zstd 
   r.resize(k);
   return r;
 }
+// a binary file on its base (FORMAT.md, part 5). A large one goes in parts, each with the stretch of the base around the same place: they are packed and unpacked side by side.
+// If the parts do not find what they need there, the whole base serves the whole file
+inline string patch(string_view base, string_view s, int level) {
+  const size_t part = 512 << 10, pad = 128 << 10;
+  if (base.empty() || s.size() < 2 * part) return zip_on(base, s, level);
+  size_t n = (s.size() + part / 2) / part;
+  struct P {
+    size_t at, n, from, len;
+    string z;
+  };
+  vector<P> p(n);
+  auto all = [&](int l) {
+    parallel(n, [&](size_t i) { p[i].z = zip_on(base.substr(p[i].from, p[i].len), s.substr(p[i].at, p[i].n), l); });
+    size_t z = 0;
+    for (auto &q : p) z += q.z.size();
+    return z;
+  };
+  for (size_t i = 0; i < n; i++) {
+    size_t a = s.size() * i / n, e = s.size() * (i + 1) / n, from = std::min(base.size(), a > pad ? a - pad : 0);
+    p[i] = {a, e - a, from, std::min(base.size(), e + pad) - from, ""};
+  }
+  if (all(3) > zip_on(base, s, 3).size() * 1.03) return zip_on(base, s, level);
+  all(level);
+  string r(1, 0);
+  putv(r, n);
+  for (auto &q : p) putv(r, q.z.size()), putv(r, q.n), putv(r, q.from), putv(r, q.len);
+  for (auto &q : p) r += q.z;
+  return r;
+}
 inline bool is_binary(string_view s) { return s.size() >= 4096 && memchr(s.data(), 0, std::min<size_t>(s.size(), 8000)); }
 
 struct Patcher {
@@ -31,6 +61,7 @@ struct Patcher {
     // answers
     i64 base = -1;
     bool in = false;  // stored this way
+    u32 steps = 0;    // files that have to be unpacked before it
     // work
     vector<u64> mark;  // samples of its content
     vector<u32> like;
@@ -38,7 +69,8 @@ struct Patcher {
   };
   vector<File> f;
   u32 depth;
-  explicit Patcher(u32 d) : depth(d) {}
+  double price;  // of one step on the way to a file, as a part of the file's size: the time it takes to read
+  Patcher(u32 d, double p) : depth(d), price(p) {}
   static vector<u64> marks(string_view s) {  // pieces of about 64 bytes, cut where the content says so; one of eight is kept
     static const auto G = [] {
       std::array<u64, 256> g;
@@ -104,10 +136,25 @@ struct Patcher {
   // Every file of l gets a base among the ones before it so that all together are smallest, and no way to a file is longer than depth.
   void tree(vector<u32> &l) {
     std::stable_sort(l.begin(), l.end(), [&](u32 a, u32 b) { return *f[a].key < *f[b].key; });
-    const u32 W = 64;  // at most so many at once
-    for (size_t a = 0; a < l.size(); a += W) {
-      u32 n = std::min<size_t>(W, l.size() - a);
-      auto at = [&](u32 i) -> File & { return f[l[a + i]]; };
+    const u32 W = 64;  // at most so many at once. The first one of the next lot is a file of the lot before, so that not every lot has to begin with a file that stands alone
+    vector<u32> lot;
+    for (size_t next = 0; next < l.size();) {
+      if (next) {  // the one that serves the first new files best
+        const size_t old = std::min<size_t>(12, lot.size()), few = std::min<size_t>(4, l.size() - next);
+        vector<double> z(old * few);
+        parallel(z.size(), [&](size_t q) {
+          const File &b = f[lot[lot.size() - 1 - q / few]], &x = f[l[next + q % few]];
+          z[q] = b.steps < depth ? std::min<double>(x.alone, zip_on(b.s, x.s, 3).size() + 24 + x.s.size() * price * (b.steps + 1)) : x.alone;
+        });
+        size_t best = 0;
+        double bz = 1e30;
+        for (size_t i = 0; i < old; i++)
+          if (double y = std::accumulate(&z[i * few], &z[i * few] + few, 0.); y < bz) bz = y, best = i;
+        lot = {lot[lot.size() - 1 - best]};
+      }
+      while (lot.size() < W && next < l.size()) lot.push_back(l[next++]);
+      const u32 n = lot.size(), begin = f[lot[0]].steps;
+      auto at = [&](u32 i) -> File & { return f[lot[i]]; };
       const double no = 1e30;
       vector<double> c(n * n, no);
       vector<std::pair<u32, u32>> job;
@@ -115,7 +162,7 @@ struct Patcher {
         for (u32 j = 0; j < i; j++) {
           u32 d = i - j;
           auto alike = [&](File &x, u32 y) { return std::find(x.like.begin(), x.like.end(), y) != x.like.end(); };
-          bool like = alike(at(i), l[a + j]) || alike(at(j), l[a + i]);
+          bool like = alike(at(i), lot[j]) || alike(at(j), lot[i]);
           if (!like && d > 8 && d != 12 && d != 16 && d != 24 && d != 32 && d != 48) continue;
           if (!like && d > 1 && at(i).alone > at(i).s.size() * .97) continue;  // packed already and nothing in common
           job.push_back({i, j});
@@ -130,6 +177,7 @@ struct Patcher {
         int pick = -1;
         bool alone = false;
       };
+      auto dear = [&](u32 i, u32 d) { return at(i).s.size() * price * d; };  // a file at depth d
       vector<B> best((depth + 1) * n * (n + 1));
       auto B_ = [&](u32 d, u32 x, u32 r) -> B & { return best[(d * n + x) * (n + 1) + r]; };
       for (u32 len = 1; len < n; len++)
@@ -141,8 +189,8 @@ struct Patcher {
             for (u32 m = x + 1; m <= r; m++) {
               double left = B_(d, x, m - 1).z, z = left + at(m).alone + B_(0, m, r).z;
               if (z < b.z) b = {z, int(m), true};
-              if (d < depth && c[m * n + x] < at(m).alone) {
-                z = left + c[m * n + x] + B_(d + 1, m, r).z;
+              if (d < depth && c[m * n + x] + dear(m, d + 1) < at(m).alone) {
+                z = left + c[m * n + x] + dear(m, d + 1) + B_(d + 1, m, r).z;
                 if (z < b.z) b = {z, int(m), false};
               }
             }
@@ -152,10 +200,10 @@ struct Patcher {
         if (r <= x) return;
         B b = B_(d, x, r);
         take(d, x, b.pick - 1);
-        if (!b.alone) at(b.pick).base = l[a + x], at(b.pick).in = at(x).in = true;
+        if (!b.alone) at(b.pick).base = lot[x], at(b.pick).in = at(x).in = true, at(b.pick).steps = d + 1;
         take(b.alone ? 0 : d + 1, b.pick, r);
       };
-      take(0, 0, n - 1);
+      take(begin, 0, n - 1);
     }
   }
 };
